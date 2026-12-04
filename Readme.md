@@ -56,3 +56,7 @@ For host-side development, use Python 3.12 and install with `python -m pip insta
 The [historical workflow](docs/legacy-workflow.md) documents the older shell runners and tools. Use it together with the original configuration and checkpoints when reconstructing an earlier experiment.
 
 For source distribution, use a code-only snapshot with clean history. A checkout needs the SC-LIO-SAM and MulRan player commits identified by its submodule pins. The default headless image and the legacy ROS 1 image use the same GTSAM build stage.
+
+## License
+
+The [MIT License](LICENSE) covers project-authored code. Third-party code is subject to its upstream terms. See the [LIO-RF license](liorf/LICENSE), the Git submodules' notices, and the GPL-3.0 upstream reference in the [historical checkpoint adapter](src/slam_rl/legacy_checkpoint.py).
