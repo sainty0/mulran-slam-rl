@@ -52,6 +52,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/thesis-smoke"
           docker run --rm --init \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
             --env "SLAM_IMAGE_ID=$(docker image inspect thesis-ci --format '{{.Id}}')" \
             --mount "type=bind,source=$PWD/tests/integration,target=/integration,readonly" \
