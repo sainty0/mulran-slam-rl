@@ -1,0 +1,16 @@
+<launch>
+  <arg name="params_file"/>
+  <arg name="save_pcd_directory"/>
+  <arg name="bridge_port" default="9090"/>
+  <param name="/use_sim_time" value="true"/>
+  <rosparam command="load" file="$(arg params_file)"/>
+  <param name="/lio_sam/savePCDDirectory" value="$(arg save_pcd_directory)"/>
+  <include file="$(find lio_sam)/launch/include/module_loam.launch"/>
+  <include file="$(find lio_sam)/launch/include/module_robot_state_publisher.launch"/>
+  <include file="$(find lio_sam)/launch/include/module_navsat.launch"/>
+  <node pkg="metric_pkg" type="metrics_exporter.py" name="thesis_metrics" required="true"/>
+  <node pkg="rosbridge_server" type="rosbridge_websocket.py" name="thesis_rosbridge" required="true">
+    <param name="port" value="$(arg bridge_port)"/>
+    <param name="address" value="127.0.0.1"/>
+  </node>
+</launch>

@@ -1,0 +1,3 @@
+dataset_root: /datasets/mulran
+runs_root: /runs
+slam_parameters: /opt/thesis_ros/share/lio_sam/config/params_mulran.yaml

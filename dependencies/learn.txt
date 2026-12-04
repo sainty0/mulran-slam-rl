@@ -1,0 +1,5 @@
+stable-baselines3==2.4.1
+gymnasium==1.0.0
+pandas==2.0.3; python_version < "3.9"
+pandas==2.2.3; python_version >= "3.9"
+matplotlib==3.7.5

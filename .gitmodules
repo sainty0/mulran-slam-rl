@@ -1,0 +1,18 @@
+[submodule "workspace/src/LIO-SAM"]
+	path = workspace/src/LIO-SAM
+	url = https://github.com/sainty0/LIO-SAM.git
+[submodule "workspace/src/ros2bag_MulRan"]
+	path = workspace/src/ros2bag_MulRan
+	url = https://github.com/ros2/rosbag2.git
+[submodule "SC-LIO-SAM"]
+	path = ros_ws/src/SC-LIO-SAM
+	url = https://github.com/sainty0/SC-LIO-SAM.git
+	branch = main
+[submodule "file_player_mulran"]
+	path = ros_ws/src/file_player_mulran
+	url = https://github.com/sainty0/file_player_mulran.git
+	branch = noetic
+[submodule "rl_vo"]
+	path = rl_vo
+	url = https://github.com/sainty0/rl_vo.git
+	branch = master

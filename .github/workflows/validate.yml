@@ -1,0 +1,57 @@
+name: Thesis checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  contracts:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Keep research files outside the code checkout
+        run: |
+          test -z "$(git ls-files -- santiago_thesis thesis_helper mulran output runs data_stamp.csv)"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU test dependencies
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            python -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.4.1
+          fi
+          python -m pip install -e '.[score,learn,ros,test]'
+      - run: python -m pytest
+      - run: slam-rl --help
+      - name: Validate both runtime configurations
+        if: runner.os == 'Linux'
+        run: |
+          SLAM_PLATFORM=linux/amd64 docker compose -f compose.yaml config --quiet
+          SLAM_PLATFORM=linux/arm64 docker compose -f compose.yaml config --quiet
+
+  linux-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: git submodule update --init ros_ws/src/SC-LIO-SAM ros_ws/src/file_player_mulran
+      - run: docker build --build-arg BUILD_JOBS=2 -f containers/Dockerfile -t thesis-ci .
+      - name: Verify controlled replay
+        run: |
+          docker run --rm --init \
+            --mount "type=bind,source=$PWD/ros_ws/src/file_player_mulran/tests/controlled_replay_check.py,target=/tmp/controlled_replay_check.py,readonly" \
+            thesis-ci bash -ec '
+            roscore >/tmp/roscore.log 2>&1 &
+            master=$!
+            trap "kill $master 2>/dev/null || true" EXIT
+            for count in $(seq 1 20); do
+              rosparam list >/dev/null 2>&1 && break
+              sleep 1
+            done
+            rosparam list >/dev/null
+            /usr/bin/python3 /tmp/controlled_replay_check.py
+          '
