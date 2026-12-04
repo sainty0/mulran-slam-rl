@@ -13,6 +13,7 @@ import sys
 import time
 from pathlib import Path
 from typing import NamedTuple, Tuple, Union
+from xmlrpc.client import ServerProxy
 
 import numpy as np
 import rospy
@@ -141,6 +142,17 @@ def gps_message(stamp, values):
     )
 
 
+def subscriber_connected(topic, subscriber):
+    with ServerProxy(rospy.get_node_uri()) as node:
+        code, message, connections = node.getBusInfo(rospy.get_name())
+    if code != 1:
+        raise RuntimeError(f"cannot query ROS connections: {message}")
+    return any(
+        peer == subscriber and direction == "o" and name == topic and connected
+        for _, peer, direction, _, name, connected, *_ in connections
+    )
+
+
 class Replay:
     def __init__(self, args, events):
         self.start_ns = args.start_ns
@@ -170,13 +182,15 @@ class Replay:
         except queue.Full:
             rospy.logwarn("Ignoring boundary %d because a command is pending", message.data)
 
-    def wait_for_consumers(self, timeout):
+    def wait_for_consumers(self, timeout, imu_subscriber):
         deadline = time.monotonic() + timeout
         while not rospy.is_shutdown():
             missing = [
                 sensor for sensor in ("lidar", "imu")
                 if self.publishers[sensor].get_num_connections() == 0
             ]
+            if imu_subscriber and not subscriber_connected(self.publishers["imu"].name, imu_subscriber):
+                missing.append(f"imu subscriber {imu_subscriber}")
             if not missing:
                 self.ready.publish(Bool(data=True))
                 return
@@ -241,6 +255,7 @@ def parse_args(argv):
     parser.add_argument(
         "--wait-for-consumers", type=float, default=30.0, help="subscriber timeout in wall seconds"
     )
+    parser.add_argument("--require-imu-subscriber", help="absolute ROS node name that must receive IMU")
     parser.add_argument("--allow-missing-scans", action="store_true", help="skip absent Ouster scans")
     args = parser.parse_args(argv)
     if not 0 <= args.start_ns < args.end_ns <= ROS_TIME_END_NS:
@@ -265,9 +280,9 @@ def main():
         rospy.logwarn("Skipping %d missing LiDAR scans in the requested interval", missing)
     replay = Replay(args, events)
     try:
-        replay.wait_for_consumers(args.wait_for_consumers)
+        replay.wait_for_consumers(args.wait_for_consumers, args.require_imu_subscriber)
         replay.run()
-    except (OSError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         rospy.logfatal("MulRan replay: %s", error)
         return 1
     return 0

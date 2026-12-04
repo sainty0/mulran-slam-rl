@@ -28,7 +28,7 @@ The supported Docker targets are Apple Silicon (`linux/arm64`) and x86-64 Linux 
    docker compose run --rm thesis slam-rl replay --experiment configs/experiments/kaist_smoke.yaml --manifest /runs/prepared/KAIST01.json --leaf 0.4
    ```
 
-The setup check prints `"status": "ok"`. Replay prints its run directory and a score with finite `ape_rmse_m` and coverage fields. The run contains `run.json`, a reference trajectory, and per-episode ROS logs and action measurements. The sample explicitly allows known gaps in the local KAIST01 scan inventory. Re-run preparation after changing the dataset.
+The setup check prints `"status": "ok"`. Replay prints its run directory and a score with finite `ape_rmse_m` and coverage fields. The run contains `run.json`, a reference trajectory, and per-episode ROS logs and action measurements. The sample explicitly allows known gaps in KAIST01. Preparation reads the original `ouster_front_stamp.csv`, `gps.csv`, and `xsens_imu.csv`. Run `prepare` again after changing the dataset or upgrading from the old merged index.
 
 On Linux, set `SLAM_USER` to your numeric UID and GID if you want host-owned output. On Docker Desktop installations with the classic builder available, `DOCKER_BUILDKIT=0 COMPOSE_BAKE=false docker compose build` is a fallback for stalled base-image metadata resolution.
 

@@ -292,6 +292,7 @@ class LiveBackend:
             "rosrun", "slam_rl_player", "replay_mulran.py", "--dir", str(spec.dataset_root),
             "--rate", str(spec.rate), "--start-ns", str(spec.start_ns), "--end-ns", str(spec.end_ns),
             "--wait-for-consumers", str(spec.startup_timeout),
+            "--require-imu-subscriber", "/lio_sam_imuPreintegration",
         ]
         if spec.allow_missing_scans:
             player.append("--allow-missing-scans")

@@ -4,7 +4,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from slam_rl.data import DataError, load_sequence_manifest, prepare_sequence, read_slam_parameters, reuse_sequence_manifest
+from slam_rl.data import (
+    SCAN_BYTES, DataError, load_sequence_manifest, prepare_sequence, read_slam_parameters,
+    reuse_sequence_manifest,
+)
 
 
 class DataTest(unittest.TestCase):
@@ -16,10 +19,11 @@ class DataTest(unittest.TestCase):
         self.sequence = self.dataset / "KAIST01"
         self.sensors = self.sequence / "sensor_data"
         (self.sensors / "Ouster").mkdir(parents=True)
-        self.index = self.sensors / "data_stamp.csv"
-        self.index.write_text("1000000000,ouster\n1500000000,gps\n1500000000,imu\n1750000000,ouster\n2000000000,ouster\n")
+        self.index = self.sensors / "ouster_front_stamp.csv"
+        self.index.write_text("1000000000\n1750000000\n2000000000\n")
         for stamp in (1_000_000_000, 1_750_000_000, 2_000_000_000):
-            (self.sensors / "Ouster" / f"{stamp}.bin").write_bytes(bytes(16))
+            with (self.sensors / "Ouster" / f"{stamp}.bin").open("wb") as scan:
+                scan.truncate(SCAN_BYTES)
         (self.sensors / "gps.csv").write_text("1500000000," + ",".join(["1"] * 12) + "\n")
         (self.sensors / "xsens_imu.csv").write_text("1500000000," + ",".join(["1"] * 16) + "\n")
         self.gt = self.sequence / "KAIST01_gt.tum"
@@ -45,7 +49,7 @@ class DataTest(unittest.TestCase):
         with patch("slam_rl.data._scan_index", side_effect=AssertionError("unexpected inventory scan")):
             self.assertEqual(reuse_sequence_manifest(path, self.dataset, "KAIST01", **options), expected)
         with self.index.open("a") as index:
-            index.write("2100000000,imu\n")
+            index.write("2100000000\n")
         with self.assertRaisesRegex(DataError, "changed since preparation"):
             reuse_sequence_manifest(path, self.dataset, "KAIST01", **options)
 
@@ -71,16 +75,30 @@ class DataTest(unittest.TestCase):
         self.assertEqual(self.prepare(allow_missing_scans=True).missing_scan_stamps, (2_000_000_000,))
 
     def test_truncated_binary_is_never_accepted(self):
-        (self.sensors / "Ouster" / "2000000000.bin").write_bytes(bytes(15))
-        with self.assertRaisesRegex(DataError, "16-byte"):
+        (self.sensors / "Ouster" / "2000000000.bin").write_bytes(bytes(16))
+        with self.assertRaisesRegex(DataError, "OS1-64 scan"):
             self.prepare(allow_missing_scans=True)
 
-    def test_duplicate_events_rejected_but_distinct_sensors_can_share_timestamp(self):
+    def test_duplicate_lidar_stamp_rejected_but_gps_and_imu_can_share_timestamp(self):
         self.prepare()
         with self.index.open("a") as f:
-            f.write("2000000000,ouster\n")
-        with self.assertRaisesRegex(DataError, "duplicate"):
+            f.write("2000000000\n")
+        with self.assertRaisesRegex(DataError, "strictly increasing"):
             self.prepare()
+
+    def test_rejects_truncated_imu_rows(self):
+        (self.sensors / "xsens_imu.csv").write_text("1500000000,1,1,1,1,1,1,1\n")
+        with self.assertRaisesRegex(DataError, "expected 17 fields"):
+            self.prepare()
+
+    def test_previous_merged_index_manifest_requires_preparing_again(self):
+        self.prepare()
+        path = self.cache / "KAIST01.json"
+        record = json.loads(path.read_text())
+        record["schema_version"] = 1
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(DataError, "run slam-rl prepare again"):
+            load_sequence_manifest(path)
 
     def test_missing_temporal_overlap_is_rejected(self):
         self.gt.write_text("3 0 0 0 0 0 0 1\n4 1 2 3 0 0 0 1\n")

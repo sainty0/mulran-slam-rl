@@ -78,11 +78,12 @@ def generate(dataset):
     lidar = sensors / "Ouster"
     lidar.mkdir(parents=True)
     rays = column_ordered_rays()
-    events = []
+    lidar_stamps = []
     with (sensors / "xsens_imu.csv").open("w", newline="") as imu_file, (
-        sequence / f"{SEQUENCE}_gt.tum"
-    ).open("w") as truth:
+        sequence / "global_pose.csv"
+    ).open("w", newline="") as truth_file:
         imu = csv.writer(imu_file)
+        truth = csv.writer(truth_file)
         for offset in range(0, END_SECONDS * SECOND + 1, IMU_PERIOD_NS):
             timestamp = START_NS + offset
             seconds = offset / SECOND
@@ -92,23 +93,18 @@ def generate(dataset):
             imu.writerow(
                 (timestamp, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, acceleration_y, GRAVITY, 0, 0, 0)
             )
-            events.append((timestamp, "imu"))
-            whole, nanos = divmod(timestamp, SECOND)
             x, y, z = position
-            truth.write(f"{whole}.{nanos:09d} {x:.9f} {y:.9f} {z:.9f} 0 0 0 1\n")
+            truth.writerow((timestamp, 1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, z))
             if offset % SCAN_PERIOD_NS == 0 and offset > 0:
                 scan(rays, position).tofile(lidar / f"{timestamp}.bin")
-                events.append((timestamp, "ouster"))
+                lidar_stamps.append(timestamp)
     with (sensors / "gps.csv").open("w", newline="") as gps_file:
         gps = csv.writer(gps_file)
         for seconds in range(END_SECONDS + 1):
             timestamp = START_NS + seconds * SECOND
             gps.writerow((timestamp, 12, 34, 0, 10, 0, 0, 0, 10, 0, 0, 0, 10))
-            events.append((timestamp, "gps"))
-    with (sensors / "data_stamp.csv").open("w", newline="") as index:
-        csv.writer(index).writerows(sorted(events))
     with (sensors / "ouster_front_stamp.csv").open("w", newline="") as index:
-        csv.writer(index).writerows((stamp,) for stamp, sensor in events if sensor == "ouster")
+        csv.writer(index).writerows((stamp,) for stamp in lidar_stamps)
 
 
 def configure(workspace, parameters):

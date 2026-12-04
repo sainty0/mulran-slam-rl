@@ -15,6 +15,12 @@ from tempfile import NamedTemporaryFile
 from .scoring import TrajectoryError, read_tum
 
 
+LIDAR_INDEX = "ouster_front_stamp.csv"
+SCAN_BYTES = 1024 * 64 * 4 * 4
+ROS_TIME_END_NS = (1 << 32) * 1_000_000_000
+MANIFEST_VERSION = 2
+
+
 class DataError(ValueError):
     """Invalid dataset or configuration."""
 
@@ -31,7 +37,7 @@ class SequenceManifest:
     timestamp_unit: str = "ns"
     ground_truth_frame: str = "MulRan global pose"
     missing_scan_stamps: tuple[int, ...] = ()
-    schema_version: int = 1
+    schema_version: int = MANIFEST_VERSION
     scan_inventory_sha256: str | None = None
 
 
@@ -60,23 +66,15 @@ def _scan_index(path: Path, lidar: Path, allow_missing: bool) -> tuple[list[int]
     indexed: list[int] = []
     missing: list[int] = []
     previous = -1
-    kinds_at_stamp: set[str] = set()
     digest = hashlib.sha256()
     with path.open(encoding="utf-8", newline="") as file:
         for row_number, row in enumerate(csv.reader(file), 1):
-            if len(row) != 2 or not row[0].strip().isdigit() or not row[1].strip():
-                raise DataError(f"{path}:{row_number}: expected nanosecond timestamp and sensor name")
-            stamp, kind = int(row[0]), row[1].strip()
-            if stamp > 2**63 - 1 or stamp < previous:
-                raise DataError(f"{path}:{row_number}: timestamp is too large or out of order")
-            if stamp != previous:
-                kinds_at_stamp.clear()
-            if kind in kinds_at_stamp:
-                raise DataError(f"{path}:{row_number}: duplicate timestamp/sensor event for {kind}")
-            kinds_at_stamp.add(kind)
+            if len(row) != 1 or not row[0].strip().isdigit():
+                raise DataError(f"{path}:{row_number}: expected one nanosecond timestamp")
+            stamp = int(row[0])
+            if not previous < stamp < ROS_TIME_END_NS:
+                raise DataError(f"{path}:{row_number}: timestamps must be valid ROS times in strictly increasing order")
             previous = stamp
-            if kind != "ouster":
-                continue
             scan = lidar / f"{stamp}.bin"
             try:
                 size = scan.stat().st_size
@@ -88,8 +86,8 @@ def _scan_index(path: Path, lidar: Path, allow_missing: bool) -> tuple[list[int]
                 missing.append(stamp)
                 digest.update(f"{stamp}:missing\n".encode())
                 continue
-            if not scan.is_file() or size == 0 or size % 16:
-                raise DataError(f"{scan}: expected nonempty 16-byte XYZI records, found {size} bytes")
+            if not scan.is_file() or size != SCAN_BYTES:
+                raise DataError(f"{scan}: expected a {SCAN_BYTES}-byte OS1-64 scan, found {size} bytes")
             indexed.append(stamp)
             digest.update(f"{stamp}:{size}\n".encode())
     if not indexed:
@@ -97,15 +95,15 @@ def _scan_index(path: Path, lidar: Path, allow_missing: bool) -> tuple[list[int]
     return indexed, tuple(missing), digest.hexdigest()
 
 
-def _check_sensor_csv(path: Path, widths: tuple[int, ...]) -> None:
+def _check_sensor_csv(path: Path, width: int) -> None:
     previous = -1
     with path.open(encoding="utf-8", newline="") as file:
         for number, row in enumerate(csv.reader(file), 1):
-            if len(row) not in widths or not row[0].strip().isdigit():
-                raise DataError(f"{path}:{number}: malformed sensor row")
+            if len(row) != width or not row[0].strip().isdigit():
+                raise DataError(f"{path}:{number}: expected {width} fields starting with a nanosecond timestamp")
             stamp = int(row[0])
-            if stamp <= previous or stamp > 2**63 - 1:
-                raise DataError(f"{path}:{number}: sensor timestamps must be increasing")
+            if not previous < stamp < ROS_TIME_END_NS:
+                raise DataError(f"{path}:{number}: timestamps must be valid ROS times in strictly increasing order")
             try:
                 finite = all(math.isfinite(float(value)) for value in row[1:])
             except ValueError as exc:
@@ -196,7 +194,7 @@ def prepare_sequence(
     raw = Path(raw_root).expanduser().resolve()
     sequence = sequence_directory(raw, sequence_id)
     sensors = sequence / "sensor_data"
-    event_index = sensors / "data_stamp.csv"
+    event_index = sensors / LIDAR_INDEX
     gps = sensors / "gps.csv"
     imu = sensors / "xsens_imu.csv"
     lidar = sensors / "Ouster"
@@ -210,8 +208,8 @@ def prepare_sequence(
         raise DataError(f"required MulRan LiDAR directory is missing: {lidar}")
     try:
         stamps, missing, scan_digest = _scan_index(event_index, lidar, allow_missing_scans)
-        _check_sensor_csv(gps, (13,))
-        _check_sensor_csv(imu, (8, 17))
+        _check_sensor_csv(gps, 13)
+        _check_sensor_csv(imu, 17)
         cache.mkdir(parents=True, exist_ok=True)
         if ground_truth is None:
             gt = sequence / f"{sequence_id}_gt.tum"
@@ -252,8 +250,8 @@ def load_sequence_manifest(path: str | Path, *, cache_root: str | Path | None = 
     path = path.resolve()
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(record, dict) or record.get("schema_version") != 1:
-            raise DataError(f"{path}: unsupported manifest schema version")
+        if not isinstance(record, dict) or record.get("schema_version") != MANIFEST_VERSION:
+            raise DataError(f"{path}: unsupported manifest schema version; run slam-rl prepare again")
         for key in ("raw_root", "event_index", "ground_truth"):
             record[key] = (path.parent / record[key]).resolve()
         record["missing_scan_stamps"] = tuple(record.get("missing_scan_stamps", ()))
@@ -281,7 +279,7 @@ def reuse_sequence_manifest(path: Path, raw_root: Path, sequence_id: str, *,
     manifest = load_sequence_manifest(path)
     sequence = sequence_directory(raw_root, sequence_id)
     if (manifest.sequence_id != sequence_id or manifest.raw_root != sequence
-            or manifest.event_index != (sequence / "sensor_data" / "data_stamp.csv").resolve()):
+            or manifest.event_index != (sequence / "sensor_data" / LIDAR_INDEX).resolve()):
         raise DataError(f"{path}: manifest does not match the configured sequence and dataset mount")
     if ground_truth is not None and manifest.ground_truth != (sequence / Path(ground_truth).expanduser()).resolve():
         raise DataError(f"{path}: manifest ground truth differs from the experiment")
