@@ -29,17 +29,20 @@ def test_stale_metrics_are_not_a_transition():
     assert not backend.actions.getvalue()
 
 
-def test_reported_tracking_loss_has_no_fabricated_fresh_samples(monkeypatch):
+@pytest.mark.parametrize("loss_seconds", [1, 2])
+def test_reported_tracking_loss_has_no_fabricated_fresh_samples(monkeypatch, loss_seconds):
     backend = fake_backend()
     monkeypatch.setattr(runtime, "score_poses", lambda *a, **k: SimpleNamespace(ape_rmse_m=0.3))
-    backend.step(0.4, episode_id="ep", step=1)
-    backend._message(runtime.TRACKING_LOST, {"data": {"secs": 2, "nsecs": 10}})
+    previous = backend.step(0.4, episode_id="ep", step=1)
+    backend._message(runtime.TRACKING_LOST, {"data": {"secs": loss_seconds, "nsecs": 10}})
     result = backend.step(0.4, episode_id="ep", step=2)
     assert result.status == "tracking_lost"
-    assert result.stamp_ns == 2 * runtime.SECOND + 10
+    assert result.stamp_ns > previous.stamp_ns
     assert result.fresh_samples == 0
     assert result.ape_m == result.processing_s == 0
-    assert json.loads(backend.actions.getvalue().splitlines()[-1])["status"] == "tracking_lost"
+    step = json.loads(backend.actions.getvalue().splitlines()[-1])
+    assert step["status"] == "tracking_lost"
+    assert step["tracking_loss_ns"] == loss_seconds * runtime.SECOND + 10
     with pytest.raises(runtime.ReplayError, match="episode has ended"):
         backend.step(0.4, episode_id="ep", step=3)
 
@@ -62,7 +65,7 @@ def test_missing_message_and_player_exit_have_distinct_failure_kinds(tmp_path):
 def fake_backend():
     backend = runtime.LiveBackend.__new__(runtime.LiveBackend)
     backend.spec = SimpleNamespace(
-        end_ns=3 * runtime.SECOND, step_ns=runtime.SECOND, rate=1.0,
+        start_ns=0, end_ns=3 * runtime.SECOND, step_ns=runtime.SECOND, rate=1.0,
         max_lag_ns=runtime.SECOND, max_gt_gap_ns=runtime.SECOND,
     )
     backend.boundary = runtime.SECOND

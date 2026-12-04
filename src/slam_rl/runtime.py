@@ -320,8 +320,12 @@ class LiveBackend:
                 continue
         raise ReplayTimeout("mapping did not acknowledge the requested voxel size", kind="action_timeout")
 
+    def _tracking_loss_stamp(self, boundary):
+        # The estimator can deliver a correction from an earlier replay window.
+        return next((stamp for stamp in self.tracking_losses if self.spec.start_ns <= stamp < boundary), None)
+
     def _tracking_loss(self, applied, start, boundary, published):
-        stamp = next((value for value in self.tracking_losses if start <= value < boundary), None)
+        stamp = self._tracking_loss_stamp(boundary)
         if stamp is None:
             return None
         reason = "SC-LIO-SAM reset IMU preintegration after detecting divergence"
@@ -335,7 +339,7 @@ class LiveBackend:
             raise ReplayError(f"{reason} during warmup", kind="tracking_lost")
         self.boundary = boundary
         self.last_snapshot = replace(
-            self.last_snapshot, step=self.step_number, stamp_ns=stamp, applied_leaf_m=applied,
+            self.last_snapshot, step=self.step_number, stamp_ns=published, applied_leaf_m=applied,
             ape_m=0, processing_s=0, status="tracking_lost", fresh_samples=0, failure_reason=reason,
         )
         return self.last_snapshot
@@ -358,7 +362,7 @@ class LiveBackend:
         if not start <= published < boundary or boundary - published > spec.max_lag_ns:
             raise ReplayError("player completion does not cover the requested source window")
         def ready():
-            if any(start <= stamp < boundary for stamp in self.tracking_losses):
+            if self._tracking_loss_stamp(boundary) is not None:
                 return True
             return (bool(self.poses) and self.poses[-1].timestamp_ns > old_odom
                     and self.poses[-1].timestamp_ns >= max(start, published - spec.max_lag_ns)
