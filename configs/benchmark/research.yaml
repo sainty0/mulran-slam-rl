@@ -1,0 +1,13 @@
+schema_version: 1
+purpose: research
+training_timesteps: 4096
+seeds: [0, 1, 2]
+training: windows/kaist01_train.yaml
+validation:
+  - windows/kaist02_validation.yaml
+test:
+  - windows/riverside01_test.yaml
+  - windows/dcc01_test.yaml
+fixed_leaf_candidates_m: [0.2, 0.4, 0.6]
+validation_repeats: 2
+test_repeats: 2

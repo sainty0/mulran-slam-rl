@@ -158,7 +158,7 @@ def doctor(paths, ros):
     if not os.access(paths["runs"], os.W_OK):
         raise ValueError(f"run directory is not writable: {paths['runs']}")
     if ros:
-        for package in ("lio_sam", "file_player", "metric_pkg", "rosbridge_server"):
+        for package in ("lio_sam", "slam_rl_player", "metric_pkg", "rosbridge_server"):
             subprocess.run(["rospack", "find", package], capture_output=True, check=True, timeout=10)
     return {**{key: str(value) for key, value in paths.items()}, "host": machine_info(), "status": "ok"}
 
@@ -176,7 +176,7 @@ def experiment_setup(paths, experiment_file, manifest_path=None):
 def execute(paths, experiment_file, mode, *, leaf=None, checkpoint=None, seed=0, timesteps=128, smoke=False,
             setup=None, manifest_path=None, legacy_bounds=None, legacy_normalizer=None, trust_checkpoint=False):
     from dataclasses import replace
-    from .runtime import LiveBackend
+    from .runtime import LiveBackend, ReplayError
 
     experiment, manifest, spec, minimum_coverage = setup or experiment_setup(paths, experiment_file, manifest_path)
     if leaf is not None and (not math.isfinite(leaf) or leaf <= 0):
@@ -198,6 +198,12 @@ def execute(paths, experiment_file, mode, *, leaf=None, checkpoint=None, seed=0,
     spec = replace(spec, parameters=params, ground_truth=truth)
     source_directory = Path(__file__).resolve().parents[2]
     image_hash = Path("/project/build-source.sha256")
+    environment_files = {}
+    for path in sorted(Path("/project/provenance").glob("*")):
+        if path.is_file():
+            target = output / path.name
+            shutil.copyfile(path, target)
+            environment_files[target.name] = content_hash(target)
     record = {
         "schema_version": 1, "run_id": output.name, "status": "running",
         "mode": mode, "parameter": MAPPING_LEAF, "parameters": options["lio_sam"],
@@ -214,11 +220,13 @@ def execute(paths, experiment_file, mode, *, leaf=None, checkpoint=None, seed=0,
             for name, relative in {
                 ".": ".",
                 "SC-LIO-SAM": "ros_ws/src/SC-LIO-SAM",
-                "file_player_mulran": "ros_ws/src/file_player_mulran",
                 "rl_vo": "rl_vo",
             }.items()
         },
         "image_source_sha256": image_hash.read_text().strip() if image_hash.is_file() else None,
+        "image_id": os.environ.get("SLAM_IMAGE_ID") or None,
+        "image_source_revision": os.environ.get("SLAM_SOURCE_REVISION") or None,
+        "environment_sha256": environment_files,
         "experiment_sha256": content_hash(experiment_file),
         "parameters_sha256": content_hash(params),
         "experiment": experiment,
@@ -258,13 +266,14 @@ def execute(paths, experiment_file, mode, *, leaf=None, checkpoint=None, seed=0,
                 record["checkpoint_sha256"] = content_hash(bundle / "manifest.json")
                 record["evaluation"] = evaluate(backend, bundle, seed=seed)
             if record["evaluation"]["status"] != "completed":
-                raise RuntimeError(f"policy playback ended with status {record['evaluation']['status']}")
+                status = record["evaluation"]["status"]
+                raise ReplayError(f"policy playback ended with status {status}", kind=status)
         else:
             snap = backend.reset(seed=seed)
             while snap.status == "running":
                 snap = backend.step(leaf, episode_id=snap.episode_id, step=snap.step + 1)
             if snap.status != "completed":
-                raise RuntimeError(f"fixed playback ended with status {snap.status}")
+                raise ReplayError(f"fixed playback ended with status {snap.status}", kind=snap.status)
         backend.close()
         if mode != "train":
             if backend.directory is None:
@@ -274,11 +283,14 @@ def execute(paths, experiment_file, mode, *, leaf=None, checkpoint=None, seed=0,
             record["estimate_sha256"] = content_hash(estimate)
             record["score"] = score_run(output, record)
             if min(record["score"][key] for key in ("interval_coverage", "sample_coverage")) < minimum_coverage:
-                raise RuntimeError("trajectory coverage fell below the experiment threshold")
+                raise ReplayError("trajectory coverage fell below the experiment threshold", kind="coverage")
         record["status"] = "ok"
     except BaseException as error:
         record["status"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
         record["failure"] = str(error) or type(error).__name__
+        record["failure_kind"] = "interrupted" if record["status"] == "interrupted" else (
+            error.kind if isinstance(error, ReplayError) else type(error).__name__
+        )
         print(f"Run recorded at {output}", file=sys.stderr)
         raise
     finally:
@@ -328,6 +340,9 @@ def parser():
     sweep = command("sweep", "repeat fixed-voxel comparisons", True)
     sweep.add_argument("--leaf", type=float, nargs="+", required=True)
     sweep.add_argument("--replicates", type=int, default=1)
+    benchmark = command("benchmark", "train and compare on disjoint MulRan sequences", True)
+    benchmark.add_argument("--spec", type=Path, required=True)
+    benchmark.add_argument("--plan", action="store_true", help="validate and show the experiment plan without ROS")
     for child in (replay, train, evaluate, sweep):
         child.add_argument("--experiment", type=Path, required=True)
         child.add_argument("--manifest", type=Path, help="reuse a manifest written by prepare")
@@ -352,6 +367,12 @@ def main(argv=None):
             result["manifest_path"] = paths["runs"] / "prepared" / f"{args.sequence}.json"
         elif args.command == "score":
             result = score_run(args.run)
+        elif args.command == "benchmark":
+            from .benchmark import run_benchmark
+
+            result = run_benchmark(paths, args.spec, plan_only=args.plan)
+            print(json.dumps(result, indent=2, default=str, allow_nan=False))
+            return int(result["status"] == "incomplete")
         elif args.command == "report":
             from .reports import compare_runs
 

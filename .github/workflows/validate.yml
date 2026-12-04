@@ -38,20 +38,34 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - run: git submodule update --init ros_ws/src/SC-LIO-SAM ros_ws/src/file_player_mulran
-      - run: docker build --build-arg BUILD_JOBS=2 -f containers/Dockerfile -t thesis-ci .
-      - name: Verify controlled replay
+      - run: git submodule update --init ros_ws/src/SC-LIO-SAM
+      - run: |
+          docker build --build-arg BUILD_JOBS=2 --build-arg "SOURCE_REVISION=$GITHUB_SHA" \
+            -f containers/Dockerfile -t thesis-ci .
+      - name: Test MulRan decoding and event order
         run: |
+          docker run --rm \
+            --mount "type=bind,source=$PWD/ros_ws/src/slam_rl_player,target=/player,readonly" \
+            thesis-ci /usr/bin/python3 -m unittest discover -s /player/tests
+      - name: Verify replay, scoring and PPO with generated sensor data
+        timeout-minutes: 8
+        run: |
+          mkdir -p "$RUNNER_TEMP/thesis-smoke"
           docker run --rm --init \
-            --mount "type=bind,source=$PWD/ros_ws/src/file_player_mulran/tests/controlled_replay_check.py,target=/tmp/controlled_replay_check.py,readonly" \
-            thesis-ci bash -ec '
-            roscore >/tmp/roscore.log 2>&1 &
-            master=$!
-            trap "kill $master 2>/dev/null || true" EXIT
-            for count in $(seq 1 20); do
-              rosparam list >/dev/null 2>&1 && break
-              sleep 1
-            done
-            rosparam list >/dev/null
-            /usr/bin/python3 /tmp/controlled_replay_check.py
-          '
+            -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
+            --env "SLAM_IMAGE_ID=$(docker image inspect thesis-ci --format '{{.Id}}')" \
+            --mount "type=bind,source=$PWD/tests/integration,target=/integration,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/thesis-smoke,target=/artifacts" \
+            thesis-ci python /integration/smoke.py /artifacts
+      - name: Upload smoke results and ROS logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-smoke
+          path: |
+            ${{ runner.temp }}/thesis-smoke/smoke-summary.json
+            ${{ runner.temp }}/thesis-smoke/runs/**/run.json
+            ${{ runner.temp }}/thesis-smoke/runs/**/steps.jsonl
+            ${{ runner.temp }}/thesis-smoke/runs/**/stack.log
+            ${{ runner.temp }}/thesis-smoke/runs/**/player.log
+          if-no-files-found: ignore

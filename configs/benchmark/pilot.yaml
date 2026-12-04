@@ -1,0 +1,9 @@
+schema_version: 1
+purpose: pilot
+training_timesteps: 32
+seeds: [0, 1]
+training: ../experiments/kaist_smoke.yaml
+test:
+  - windows/riverside01_pilot.yaml
+pilot_fixed_leaf_m: 0.4
+test_repeats: 1

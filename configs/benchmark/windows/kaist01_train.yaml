@@ -1,0 +1,9 @@
+sequence: KAIST01
+start_seconds: 12.0
+warmup_seconds: 4.0
+duration_seconds: 180.0
+step_seconds: 1.0
+rate: 1.0
+allow_missing_scans: true
+max_odometry_lag_seconds: 0.7
+max_gt_gap_seconds: 0.05

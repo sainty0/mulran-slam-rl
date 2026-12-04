@@ -59,6 +59,8 @@ def _conditions(run: dict, parameter: str) -> dict:
         "parameters": controls,
         "experiment": {key: experiment.get(key) for key in _EXPERIMENT_FIELDS},
         "image_source_sha256": source,
+        "image_id": run.get("image_id"),
+        "environment_sha256": run.get("environment_sha256"),
     }
 
 
@@ -140,6 +142,7 @@ def compare_runs(paths: Iterable[str | Path], *, parameter: str = "mappingSurfLe
             "status": status,
             "ape_rmse_m": value,
             "failure": run.get("failure"),
+            "failure_kind": run.get("failure_kind"),
             "source": str(Path(path).resolve()),
         })
     if reference is None:

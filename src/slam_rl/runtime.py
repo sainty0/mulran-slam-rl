@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 import os
@@ -24,6 +24,7 @@ LEAF_REQUEST = "/lio_sam/params/mapping_surf_leaf_size"
 LEAF_APPLIED = LEAF_REQUEST + "_applied"
 PROCESSING = "/lio_sam/mapping/processing"
 ODOMETRY = "/lio_sam/mapping/odometry_incremental"
+TRACKING_LOST = "/lio_sam/imu/tracking_lost"
 ADVANCE = "/file_player_advance_to"
 COMPLETE = "/file_player_step_completed"
 READY = "/file_player_ready"
@@ -37,6 +38,14 @@ FIELDS = (
 
 class ReplayError(RuntimeError):
     """Replay did not produce a trustworthy transition."""
+
+    def __init__(self, message, *, kind="protocol"):
+        super().__init__(message)
+        self.kind = kind
+
+
+class ReplayTimeout(ReplayError):
+    """A healthy process did not acknowledge or produce a message in time."""
 
 
 @dataclass(frozen=True)
@@ -82,7 +91,8 @@ class OwnedProcesses:
     def check(self):
         for child, log in self.children:
             if child.poll() is not None:
-                raise ReplayError(f"{child.args[0]} exited with {child.returncode}; see {log}")
+                kind = "player_exit" if log.name == "player.log" else "stack_exit"
+                raise ReplayError(f"{child.args[0]} exited with {child.returncode}; see {log}", kind=kind)
 
     def close(self):
         for child, _ in reversed(self.children):
@@ -116,7 +126,7 @@ class Bridge:
                 break
             except (OSError, websocket.WebSocketException) as error:
                 if time.monotonic() >= deadline:
-                    raise ReplayError(f"cannot connect to rosbridge at {uri}: {error}") from error
+                    raise ReplayError(f"cannot connect to rosbridge at {uri}: {error}", kind="transport") from error
                 time.sleep(0.15)
 
     def send(self, operation, **payload):
@@ -129,9 +139,9 @@ class Bridge:
         except self._websocket.WebSocketTimeoutException:
             return {}
         except (OSError, self._websocket.WebSocketException) as error:
-            raise ReplayError(f"rosbridge stream closed: {error}") from error
+            raise ReplayError(f"rosbridge stream closed: {error}", kind="transport") from error
         if not frame:
-            raise ReplayError("rosbridge returned an empty frame")
+            raise ReplayError("rosbridge returned an empty frame", kind="transport")
         message = json.loads(frame)
         if message.get("op") == "publish":
             self._on_message(message["topic"], message["msg"])
@@ -139,13 +149,13 @@ class Bridge:
             raise ReplayError(f"rosbridge rejected a request: {message.get('msg')}")
         return message
 
-    def wait(self, condition, timeout, description):
+    def wait(self, condition, timeout, description, *, kind="timeout"):
         deadline = time.monotonic() + timeout
         while not condition():
             self._check()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ReplayError(f"timed out waiting for {description}")
+                raise ReplayTimeout(f"timed out waiting for {description}", kind=kind)
             self.receive(remaining)
 
     def trigger(self, service):
@@ -160,7 +170,7 @@ class Bridge:
                 if not reply.get("result") or not values.get("success"):
                     raise ReplayError(f"{service} failed: {values}")
                 return values.get("message", "")
-        raise ReplayError(f"timed out calling {service}")
+        raise ReplayTimeout(f"timed out calling {service}", kind="metrics_timeout")
 
     def close(self):
         self.socket.close(timeout=0.5)
@@ -218,6 +228,9 @@ class LiveBackend:
             if not math.isfinite(value) or value < 0:
                 raise ReplayError("received invalid mapping processing time")
             self.processing.append((stamp_ns, value))
+        elif topic == TRACKING_LOST:
+            stamp = msg["data"]
+            self.tracking_losses.append(int(stamp["secs"]) * SECOND + int(stamp["nsecs"]))
         else:
             self.events[topic] = (self.events.get(topic, (0, None))[0] + 1, msg["data"])
 
@@ -231,6 +244,8 @@ class LiveBackend:
         self.actions = (self.directory / "steps.jsonl").open("w", buffering=1)
         self.events = {}
         self.processing = []
+        self.tracking_losses = []
+        self.last_snapshot = None
         self.poses.clear()
         self.snapshot_sequence = 0
         self.boundary = self.spec.start_ns
@@ -266,6 +281,7 @@ class LiveBackend:
         self.bridge = Bridge(f"ws://127.0.0.1:{bridge_port}", self.processes, self._message, spec.startup_timeout)
         for topic, message_type in [
             (ODOMETRY, "nav_msgs/Odometry"), (PROCESSING, "geometry_msgs/Vector3Stamped"),
+            (TRACKING_LOST, "std_msgs/Time"),
             (LEAF_APPLIED, "std_msgs/Float32"), (COMPLETE, "std_msgs/UInt64"),
             (READY, "std_msgs/Bool"),
         ]:
@@ -273,9 +289,9 @@ class LiveBackend:
         self.bridge.send("advertise", topic=LEAF_REQUEST, type="std_msgs/Float32")
         self.bridge.send("advertise", topic=ADVANCE, type="std_msgs/UInt64")
         player = [
-            "rosrun", "file_player", "file_player_headless", "--dir", str(spec.dataset_root),
+            "rosrun", "slam_rl_player", "replay_mulran.py", "--dir", str(spec.dataset_root),
             "--rate", str(spec.rate), "--start-ns", str(spec.start_ns), "--end-ns", str(spec.end_ns),
-            "--start-paused", "--no-radar", "--wait-for-consumers", str(spec.startup_timeout),
+            "--wait-for-consumers", str(spec.startup_timeout),
         ]
         if spec.allow_missing_scans:
             player.append("--allow-missing-scans")
@@ -299,10 +315,29 @@ class LiveBackend:
             try:
                 self.bridge.wait(confirmed, 1.0, "the applied voxel size")
                 return float(self.events[LEAF_APPLIED][1])
-            except ReplayError as error:
-                if not str(error).startswith("timed out"):
-                    raise
-        raise ReplayError("mapping did not acknowledge the requested voxel size")
+            except ReplayTimeout:
+                continue
+        raise ReplayTimeout("mapping did not acknowledge the requested voxel size", kind="action_timeout")
+
+    def _tracking_loss(self, applied, start, boundary, published):
+        stamp = next((value for value in self.tracking_losses if start <= value < boundary), None)
+        if stamp is None:
+            return None
+        reason = "SC-LIO-SAM reset IMU preintegration after detecting divergence"
+        self.actions.write(json.dumps({
+            "episode_id": self.episode_id, "step": self.step_number,
+            "source_start_ns": start, "source_end_ns": boundary, "published_ns": published,
+            "applied_leaf_m": applied, "tracking_loss_ns": stamp, "status": "tracking_lost",
+            "failure_reason": reason, "fresh_samples": 0,
+        }) + "\n")
+        if self.last_snapshot is None:
+            raise ReplayError(f"{reason} during warmup", kind="tracking_lost")
+        self.boundary = boundary
+        self.last_snapshot = replace(
+            self.last_snapshot, step=self.step_number, stamp_ns=stamp, applied_leaf_m=applied,
+            ape_m=0, processing_s=0, status="tracking_lost", fresh_samples=0, failure_reason=reason,
+        )
+        return self.last_snapshot
 
     def _advance(self, leaf, boundary):
         spec = self.spec
@@ -316,24 +351,32 @@ class LiveBackend:
         timeout = (boundary - start) / SECOND / spec.rate + 12
         self.bridge.wait(
             lambda: self.events.get(COMPLETE, (0, 0))[0] > previous,
-            timeout, f"player completion at {boundary}",
+            timeout, f"player completion at {boundary}", kind="player_timeout",
         )
         published = int(self.events[COMPLETE][1])
         if not start <= published < boundary or boundary - published > spec.max_lag_ns:
             raise ReplayError("player completion does not cover the requested source window")
-        self.bridge.wait(
-            lambda: bool(self.poses) and self.poses[-1].timestamp_ns > old_odom
-            and self.poses[-1].timestamp_ns >= max(start, published - spec.max_lag_ns)
-            and any(stamp >= start for stamp, _ in self.processing),
-            6, "fresh, aligned odometry and processing samples",
-        )
+        def ready():
+            if any(start <= stamp < boundary for stamp in self.tracking_losses):
+                return True
+            return (bool(self.poses) and self.poses[-1].timestamp_ns > old_odom
+                    and self.poses[-1].timestamp_ns >= max(start, published - spec.max_lag_ns)
+                    and any(start <= stamp < boundary for stamp, _ in self.processing))
+
+        self.bridge.wait(ready, 6, "fresh, aligned odometry and processing samples", kind="odometry_timeout")
+        loss = self._tracking_loss(applied, start, boundary, published)
+        if loss is not None:
+            return loss
         metrics = json.loads(self.bridge.trigger("/rl_metrics/snapshot"))
+        loss = self._tracking_loss(applied, start, boundary, published)
+        if loss is not None:
+            return loss
         sequence = metrics.get("snapshot_sequence", 0)
         # ROS converts seconds to float for this field. The trajectory retains exact stamps.
         newest = metrics.get("last_odometry_seconds")
         if (metrics.get("schema_version") != 1 or sequence <= self.snapshot_sequence
                 or not newest or round(newest * SECOND) + 1_000 < max(start, published - spec.max_lag_ns)):
-            raise ReplayError("metrics snapshot is stale or uses an unsupported schema")
+            raise ReplayError("metrics snapshot is stale or uses an unsupported schema", kind="invalid_measurement")
         self.snapshot_sequence = sequence
         latest = self.poses[-1].timestamp_ns
         lookback = [pose for pose in self.poses if pose.timestamp_ns >= latest - 3 * SECOND]
@@ -362,17 +405,19 @@ class LiveBackend:
             "processing_s": processing, "processing_samples": len(timings),
             "fresh_samples": fresh, "rolling_ape_m": ape, "status": status,
         }, allow_nan=False) + "\n")
-        return Snapshot(
+        self.last_snapshot = Snapshot(
             episode_id=self.episode_id, step=self.step_number, stamp_ns=latest,
             scalars=scalars, tokens=tokens, critic=metrics["critique_tail"],
             applied_leaf_m=applied, ape_m=ape, processing_s=processing,
             status=status, fresh_samples=fresh,
         )
+        return self.last_snapshot
 
     def step(self, leaf_m, *, episode_id, step):
         if episode_id != self.episode_id or step != self.step_number + 1:
             raise ReplayError("action has the wrong episode or step")
-        if self.boundary >= self.spec.end_ns:
+        if self.boundary >= self.spec.end_ns or (
+                self.last_snapshot is not None and self.last_snapshot.status == "tracking_lost"):
             raise ReplayError("episode has ended; reset before stepping")
         self.step_number = step
         return self._advance(leaf_m, min(self.boundary + self.spec.step_ns, self.spec.end_ns))

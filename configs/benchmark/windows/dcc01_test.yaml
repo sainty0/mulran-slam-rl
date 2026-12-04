@@ -1,0 +1,8 @@
+sequence: DCC01
+start_seconds: 40.0
+warmup_seconds: 4.0
+duration_seconds: 30.0
+step_seconds: 1.0
+rate: 1.0
+max_odometry_lag_seconds: 0.7
+max_gt_gap_seconds: 0.05

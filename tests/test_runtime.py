@@ -23,9 +23,40 @@ def test_step_accepts_fresh_metrics_and_records_applied_action(monkeypatch):
 def test_stale_metrics_are_not_a_transition():
     backend = fake_backend()
     backend.snapshot_sequence = 1
-    with pytest.raises(runtime.ReplayError, match="stale"):
+    with pytest.raises(runtime.ReplayError, match="stale") as error:
         backend.step(0.4, episode_id="ep", step=1)
+    assert error.value.kind == "invalid_measurement"
     assert not backend.actions.getvalue()
+
+
+def test_reported_tracking_loss_has_no_fabricated_fresh_samples(monkeypatch):
+    backend = fake_backend()
+    monkeypatch.setattr(runtime, "score_poses", lambda *a, **k: SimpleNamespace(ape_rmse_m=0.3))
+    backend.step(0.4, episode_id="ep", step=1)
+    backend._message(runtime.TRACKING_LOST, {"data": {"secs": 2, "nsecs": 10}})
+    result = backend.step(0.4, episode_id="ep", step=2)
+    assert result.status == "tracking_lost"
+    assert result.stamp_ns == 2 * runtime.SECOND + 10
+    assert result.fresh_samples == 0
+    assert result.ape_m == result.processing_s == 0
+    assert json.loads(backend.actions.getvalue().splitlines()[-1])["status"] == "tracking_lost"
+    with pytest.raises(runtime.ReplayError, match="episode has ended"):
+        backend.step(0.4, episode_id="ep", step=3)
+
+
+def test_missing_message_and_player_exit_have_distinct_failure_kinds(tmp_path):
+    bridge = runtime.Bridge.__new__(runtime.Bridge)
+    bridge._check = lambda: None
+    with pytest.raises(runtime.ReplayTimeout) as timeout:
+        bridge.wait(lambda: False, 0, "new odometry", kind="odometry_timeout")
+    assert timeout.value.kind == "odometry_timeout"
+
+    processes = runtime.OwnedProcesses()
+    processes.children.append((SimpleNamespace(poll=lambda: 1, args=["rosrun"], returncode=1),
+                               tmp_path / "player.log"))
+    with pytest.raises(runtime.ReplayError, match="exited") as error:
+        processes.check()
+    assert error.value.kind == "player_exit"
 
 
 def fake_backend():
@@ -41,6 +72,8 @@ def fake_backend():
     backend.actions = StringIO()
     backend.events = {}
     backend.processing = []
+    backend.tracking_losses = []
+    backend.last_snapshot = None
     backend.poses = deque()
     backend.gt_stamps = backend.ground_truth = ()
     backend._apply = lambda leaf: leaf
@@ -49,11 +82,12 @@ def fake_backend():
         def send(self, op, *, topic, msg):
             assert op == "publish" and topic == runtime.ADVANCE
             stamp = msg["data"] - 20_000_000
-            backend.events[runtime.COMPLETE] = (1, stamp)
+            previous = backend.events.get(runtime.COMPLETE, (0, None))[0]
+            backend.events[runtime.COMPLETE] = (previous + 1, stamp)
             backend.poses.append(Pose(stamp, (1, 2, 3), (0, 0, 0, 1)))
             backend.processing.append((stamp, 0.02))
 
-        def wait(self, condition, _timeout, _description):
+        def wait(self, condition, _timeout, _description, **_kwargs):
             assert condition()
 
         def trigger(self, service):

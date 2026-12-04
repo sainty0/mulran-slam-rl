@@ -1,5 +1,7 @@
 # Docker SLAM Evaluation Toolkit
 
+This page records the older ROS GUI and shell workflow. Its examples assume the historical dependencies from the thesis archive. For the supported headless commands, use the [current README](../Readme.md).
+
 This repository provides a reproducible environment to evaluate SC-LIO-SAM on MulRan sequences, export odometry to TUM format, compute APE/RPE with evo, and run one-factor-at-a-time (OFAT) parameter sweeps with replicates.
 
 The original shell scripts have been converted and refactored into a modular Python package under `scripts/eval_sweep/`. A thin wrapper (`scripts/eval_sweep.py`) is kept for backward compatibility.

@@ -28,16 +28,17 @@ RUN ldconfig
 WORKDIR /catkin_ws
 COPY ros_ws/src/ src/
 RUN source /opt/ros/noetic/setup.bash \
-    && catkin_make -j"${BUILD_JOBS}" -DCMAKE_BUILD_TYPE=Release -DFILE_PLAYER_BUILD_GUI=OFF \
+    && catkin_make -j"${BUILD_JOBS}" -DCMAKE_BUILD_TYPE=Release \
        -DCMAKE_INSTALL_PREFIX=/opt/thesis_ros install \
     && (cd /catkin_ws && find src -type f -print0 | sort -z | xargs -0 sha256sum) > /opt/ros-source.files
 
 FROM ros AS learning-deps
 WORKDIR /deps
-COPY dependencies/base.txt dependencies/score.txt dependencies/learn.txt dependencies/ros.txt dependencies/torch.txt ./
+COPY dependencies/runtime-py38.lock dependencies/torch.txt ./
 RUN python3 -m venv /opt/learning \
     && /opt/learning/bin/pip install --no-cache-dir --no-deps --index-url https://download.pytorch.org/whl/cpu -r torch.txt \
-    && /opt/learning/bin/pip install --no-cache-dir -r base.txt -r score.txt -r learn.txt -r ros.txt -r torch.txt
+    && /opt/learning/bin/pip install --no-cache-dir --no-deps -r runtime-py38.lock \
+    && /opt/learning/bin/pip check
 
 FROM ros AS thesis
 COPY --from=gtsam /usr/local/lib/ /usr/local/lib/
@@ -45,15 +46,22 @@ COPY --from=ros-build /opt/thesis_ros/ /opt/thesis_ros/
 COPY --from=learning-deps /opt/learning/ /opt/learning/
 RUN ldconfig
 WORKDIR /project
-COPY pyproject.toml .
+COPY pyproject.toml LICENSE ./
 COPY dependencies/ dependencies/
 COPY src/ src/
-RUN /opt/learning/bin/pip install --no-cache-dir --no-deps .
+RUN /opt/learning/bin/pip install --no-cache-dir --no-deps . \
+    && /opt/learning/bin/pip check \
+    && mkdir -p /project/provenance \
+    && dpkg-query -W > /project/provenance/os-packages.tsv \
+    && /opt/learning/bin/pip freeze > /project/provenance/python-packages.txt
 COPY configs/ configs/
 COPY containers/entrypoint.sh containers/entrypoint.sh
 COPY --from=ros-build /opt/ros-source.files ros-source.files
-RUN { cat ros-source.files; sha256sum pyproject.toml; find src configs dependencies -type f -print0 | sort -z | xargs -0 sha256sum; } \
+RUN { cat ros-source.files; sha256sum pyproject.toml LICENSE; find src configs dependencies -type f -print0 | sort -z | xargs -0 sha256sum; } \
     | sha256sum > build-source.sha256
+ARG SOURCE_REVISION
+LABEL org.opencontainers.image.revision="${SOURCE_REVISION}"
+ENV SLAM_SOURCE_REVISION="${SOURCE_REVISION}"
 ENV PATH="/opt/learning/bin:${PATH}" PYTHONUNBUFFERED=1
 ENTRYPOINT ["/bin/bash", "/project/containers/entrypoint.sh"]
 CMD ["slam-rl", "--help"]

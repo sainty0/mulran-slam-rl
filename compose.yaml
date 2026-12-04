@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: containers/Dockerfile
+      args:
+        SOURCE_REVISION: ${SLAM_SOURCE_REVISION:-}
     platform: ${SLAM_PLATFORM:-}
     init: true
     user: ${SLAM_USER:-0:0}
@@ -13,6 +15,7 @@ services:
       SLAM_RUNS_ROOT: /runs
       SLAM_HOST_ID: ${SLAM_HOST_ID:-}
       SLAM_IMAGE_PLATFORM: ${SLAM_PLATFORM:-native}
+      SLAM_IMAGE_ID: ${SLAM_IMAGE_ID:-}
     working_dir: /project
     command: ["slam-rl", "doctor", "--config", "configs/container.yaml", "--ros"]
     volumes:
